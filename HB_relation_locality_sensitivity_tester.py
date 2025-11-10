@@ -536,7 +536,3 @@ if __name__ == '__main__':
     for event_types in [4000]:
         for mutate_times in [300]:
                 main(n, N, M, msg_prob, global_seed, num_runs, event_types, num_hashes, partition_by_type, mutate_times, encode_global_id, similarity_test)
-
-
-
-

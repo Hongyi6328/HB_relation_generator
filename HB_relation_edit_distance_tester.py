@@ -2,82 +2,77 @@ import random
 from datetime import datetime
 import numpy as np
 from tqdm import tqdm
-from tqdm.contrib.concurrent import process_map
 from multiprocessing import Pool, cpu_count
 from HB_relation_locality_sensitivity_tester import generate_HB_relations, get_block_id
 import pandas
 
-NUM_WORKERS = cpu_count() - 2
+
+NUM_WORKERS = max(1, cpu_count() - 2)
 
 
-def construct_mm_key_split(N, M, events_per_node, partition_by_type, event_types):
+def sort_by_keys_inplace(A, B, sort_2nd_dim):
+    indices = np.argsort(A, kind='stable')
+    B[:] = B[indices]
+    if sort_2nd_dim:
+        B[:] = B[:, indices]
+
+
+def construct_mm_key(N, M, events_per_node, event_types, config):
+    split = bool(config.get("split", False))
+    sort = bool(config.get("sort", False))
+    count_local_event = bool(config.get("count_local_event", True))
+    partition_by_type = config.get("partition_by_type", "Both")
+
+    assert (count_local_event or not split)
+    assert (partition_by_type != "OnlyVC" or split)
+    assert (partition_by_type in ["OnlyVC", "Both", "Neither"])
+
     if partition_by_type == "Both":
-        vector_clock = [[[0 for _ in range(M)] for _ in range(event_types)] for _ in range(N)]
+        if split:
+            vector_clock = [[[0 for _ in range(M)] for _ in range(event_types)] for _ in range(N)]
         message_matrix = [[[[0 for _ in range(M)] for _ in range(event_types)] for _ in range(N)] for _ in range(N)]
-
-        for node_idx in range(N):
-            num_events = len(events_per_node[node_idx])
-            for event_idx in range(num_events):
-                ev = events_per_node[node_idx][event_idx]
-                block_id = get_block_id(event_idx, M)
-                vector_clock[node_idx][ev.event_type][block_id] += 1
-                if ev.receiver is not None:
-                    message_matrix[node_idx][ev.receiver.node][ev.event_type][block_id] += 1
-
     elif partition_by_type == "Neither":
-        vector_clock = [[0 for _ in range(M)] for _ in range(N)]
+        if split:
+            vector_clock = [[0 for _ in range(M)] for _ in range(N)]
         message_matrix = [[[0 for _ in range(M)] for _ in range(N)] for _ in range(N)]
-
-        for node_idx in range(N):
-            num_events = len(events_per_node[node_idx])
-            for event_idx in range(num_events):
-                ev = events_per_node[node_idx][event_idx]
-                block_id = get_block_id(event_idx, M)
-                vector_clock[node_idx][block_id] += 1
-                if ev.receiver is not None:
-                    message_matrix[node_idx][ev.receiver.node][block_id] += 1
-
     elif partition_by_type == "OnlyVC":
-        vector_clock = [[[0 for _ in range(M)] for _ in range(event_types)] for _ in range(N)]
+        if split:
+            vector_clock = [[[0 for _ in range(M)] for _ in range(event_types)] for _ in range(N)]
         message_matrix = [[[0 for _ in range(M)] for _ in range(N)] for _ in range(N)]
 
-        for node_idx in range(N):
-            num_events = len(events_per_node[node_idx])
-            for event_idx in range(num_events):
-                ev = events_per_node[node_idx][event_idx]
-                block_id = get_block_id(event_idx, M)
-                vector_clock[node_idx][ev.event_type][block_id] += 1
-                if ev.receiver is not None:
-                    message_matrix[node_idx][ev.receiver.node][block_id] += 1
-    return np.array(vector_clock), np.array(message_matrix)
-
-
-def construct_mm_key_non_split(N, M, events_per_node, partition_by_type, event_types):
-    if partition_by_type == "Both":
-        message_matrix = [[[[0 for _ in range(M)] for _ in range(event_types)] for _ in range(N)] for _ in range(N)]
-
-        for node_idx in range(N):
-            num_events = len(events_per_node[node_idx])
-            for event_idx in range(num_events):
-                ev = events_per_node[node_idx][event_idx]
-                block_id = get_block_id(event_idx, M)
-                message_matrix[node_idx][node_idx][ev.event_type][block_id] += 1
-                if ev.receiver is not None:
+    for node_idx in range(N):
+        num_events = len(events_per_node[node_idx])
+        for event_idx in range(num_events):
+            ev = events_per_node[node_idx][event_idx]
+            block_id = get_block_id(event_idx, M)
+            if count_local_event:
+                if split:
+                    if partition_by_type in ["OnlyVC", "Both"]:
+                        vector_clock[node_idx][ev.event_type][block_id] += 1
+                    else:
+                        vector_clock[node_idx][block_id] += 1
+                else:
+                    if partition_by_type == "Both":
+                        message_matrix[node_idx][node_idx][ev.event_type][block_id] += 1
+                    else:
+                        message_matrix[node_idx][node_idx][block_id] += 1
+            if ev.receiver is not None:
+                if partition_by_type == "Both":
                     message_matrix[node_idx][ev.receiver.node][ev.event_type][block_id] += 1
-
-    elif partition_by_type == "Neither":
-        message_matrix = [[[0 for _ in range(M)] for _ in range(N)] for _ in range(N)]
-
-        for node_idx in range(N):
-            num_events = len(events_per_node[node_idx])
-            for event_idx in range(num_events):
-                ev = events_per_node[node_idx][event_idx]
-                block_id = get_block_id(event_idx, M)
-                message_matrix[node_idx][node_idx][block_id] += 1
-                if ev.receiver is not None:
+                else:
                     message_matrix[node_idx][ev.receiver.node][block_id] += 1
 
-    return np.array(message_matrix)
+    if split:
+        vector_clock = np.array(vector_clock)
+    message_matrix = np.array(message_matrix)
+
+    if sort:
+        num_events_per_node = [len(events_per_node[node_idx]) for node_idx in range(N)]
+        sort_by_keys_inplace(num_events_per_node, message_matrix, True)
+        if split:
+            sort_by_keys_inplace(num_events_per_node, vector_clock, False)
+
+    return (vector_clock, message_matrix) if split else message_matrix
 
 
 class SimilarityDecider:
@@ -98,7 +93,7 @@ class SimilarityDecider:
 
 
 def worker_task(args):
-    n, N, M, msg_prob, global_seed, num_runs, event_types, partition_by_type, similarity_proportion, similarity_threshold, similarity_decider, split = args
+    n, N, M, msg_prob, global_seed, num_runs, event_types, partition_by_type, similarity_proportion, similarity_threshold, similarity_decider, mm_key_config = args
     rng_main = random.Random(global_seed)
 
     # if partition_by_type == "Both":
@@ -125,10 +120,10 @@ def worker_task(args):
         events_per_node, _, _ = generate_HB_relations(n, N, M, msg_prob, event_types, rng_main)
 
         start_time = datetime.now()
-        if split:
-            vc, mm = construct_mm_key_split(N, M, events_per_node, partition_by_type, event_types)
+        if mm_key_config["split"]:
+            vc, mm = construct_mm_key(N, M, events_per_node, event_types, mm_key_config)
         else:
-            mm = construct_mm_key_non_split(N, M, events_per_node, partition_by_type, event_types)
+            mm = construct_mm_key(N, M, events_per_node, event_types, mm_key_config)
         total_mm_construction_time += (datetime.now() - start_time).total_seconds()
 
         # total_vc += vc
@@ -136,7 +131,7 @@ def worker_task(args):
 
         start_time = datetime.now()
         is_similar_to_existing_state = False
-        if split:
+        if mm_key_config["split"]:
             for vc_mm in vc_mm_list:
                 if similarity_decider.decide(vc_mm, (vc, mm)):
                     is_similar_to_existing_state = True
@@ -154,7 +149,7 @@ def worker_task(args):
 
     pbar.close()
 
-    return n, N, M, msg_prob, num_runs, event_types, partition_by_type, similarity_proportion, similarity_threshold, len(vc_mm_list), total_mm_construction_time, total_mm_comparison_time
+    return n, N, M, msg_prob, num_runs, event_types, similarity_proportion, similarity_threshold, mm_key_config, len(vc_mm_list), total_mm_construction_time, total_mm_comparison_time
 
 
 if __name__ == '__main__':
@@ -164,39 +159,53 @@ if __name__ == '__main__':
     msg_prob = 0.5
     num_runs = 5000
     event_types = 10
-    partition_by_type = "Both"
     global_seed = datetime.now().microsecond
+    similarity_proportion = "NA"
     similarity_threshold = (1500, 1500)
-    split = False
 
     data_log = []
     tasks = []
 
+    mm_key_config = {
+        "split": False,
+        "sort": True,
+        "count_local_event": True,
+        "partition_by_type": "Both"
+    }
     metadata = f"""
-    split = {split}
-    for n in [1000]:
-        for N in [5]:
-            for M in [2, 5]:
-                for msg_prob in [0.5, 0.99]:
-                    for event_types in [30, 50]:
-                        for partition_by_type in ["Both"]:
-                            for similarity_proportion in [0.1, 0.3, 0.5, 0.7]:
-    """
+    mm_key_config: {mm_key_config}
 
     for n in [1000]:
         for N in [5]:
-            for M in [2, 5]:
-                for msg_prob in [0.5, 0.99]:
-                    for event_types in [30, 50]:
+            for M in [1]:
+                for msg_prob in [0.5]:
+                    for event_types in [50, 100]:
                         for partition_by_type in ["Both"]:
-                            for similarity_proportion in [0.1, 0.3, 0.5, 0.7]:
-                                similarity_threshold = 2 * similarity_proportion * n
-                                similarity_decider = SimilarityDecider(similarity_threshold, split)
-                                tasks.append((n, N, M, msg_prob, global_seed, num_runs, event_types, partition_by_type, similarity_proportion, similarity_threshold, similarity_decider, split))
+                            for similarity_threshold in [200, 400, 600, 800]:
+    """
+    for n in [1000]:
+        for N in [5]:
+            for M in [2]:
+                for msg_prob in [0.2]:
+                    for event_types in [16]:
+                        for partition_by_type in ["Both"]:
+                            for similarity_threshold in [600]:
+
+                                similarity_decider = SimilarityDecider(similarity_threshold, mm_key_config["split"])
+                                mm_key_config["count_local_event"] = False
+                                tasks.append((n, N, M, msg_prob, global_seed, num_runs, event_types, partition_by_type, similarity_proportion, similarity_threshold, similarity_decider, mm_key_config.copy()))
+
+                                similarity_threshold *= msg_prob
+                                similarity_decider = SimilarityDecider(similarity_threshold, mm_key_config["split"])
+                                mm_key_config["count_local_event"] = True
+                                tasks.append((n, N, M, msg_prob, global_seed, num_runs, event_types, partition_by_type,
+                                              similarity_proportion, similarity_threshold, similarity_decider,
+                                              mm_key_config.copy()))
 
     with Pool(processes=NUM_WORKERS) as pool:
         results_iter = pool.imap_unordered(worker_task, tasks)
-        for n, N, M, msg_prob, num_runs, event_types, partition_by_type, similarity_proportion, similarity_threshold, num_distinct_states, total_mm_construction_time, total_mm_comparison_time in results_iter:
+        for n, N, M, msg_prob, num_runs, event_types, similarity_proportion, similarity_threshold, mm_key_config, num_distinct_states, total_mm_construction_time, total_mm_comparison_time in results_iter:
+
             data_log.append({
                 "n": n,
                 "N": N,
@@ -204,7 +213,7 @@ if __name__ == '__main__':
                 "msg_prob": msg_prob,
                 "num_runs": num_runs,
                 "event_types": event_types,
-                "partition_by_type": partition_by_type,
+
                 "similarity_proportion": similarity_proportion,
                 # "vc_similarity_proportion": vc_similarity_proportion,
                 # "mm_similarity_proportion": mm_similarity_proportion,
@@ -212,7 +221,7 @@ if __name__ == '__main__':
                 "num_distinct_states": num_distinct_states,
                 "total_mm_construction_time": total_mm_construction_time,
                 "total_mm_comparison_time": total_mm_comparison_time,
-            })
+            } | mm_key_config)
 
             result = f"""
                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^RESULT^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -222,11 +231,9 @@ if __name__ == '__main__':
                 msg_prob={msg_prob}
                 num_runs={num_runs}
                 event_types={event_types}
-                partition_by_type={partition_by_type}
-                similarity_proportion={similarity_proportion}
-                split={split}
+                mm_key_config={mm_key_config}
                 
-
+                similarity_proportion={similarity_proportion}                
                 similarity_threshold={similarity_threshold}
 
                 num_distinct_states={num_distinct_states}
